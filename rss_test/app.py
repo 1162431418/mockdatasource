@@ -9,7 +9,7 @@ Endpoints:
 - POST /push          push a new item as JSON
 - POST /reset         clear all items
 
-The service persists items to mockdatasource/data/items.json so the feed
+The service persists items to rss_test/data/items.json so the feed
 survives restarts.
 """
 
@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from http import HTTPStatus
@@ -30,22 +30,9 @@ from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 
-HOST = os.getenv("MOCK_RSS_HOST", "127.0.0.1")
-PORT = int(os.getenv("MOCK_RSS_PORT", "8787"))
-TIMEZONE_NAME = os.getenv("MOCK_RSS_TIMEZONE", "Asia/Shanghai")
-FEED_TITLE = os.getenv("MOCK_RSS_TITLE", "Crucix Mock RSS Feed")
-FEED_DESCRIPTION = os.getenv(
-    "MOCK_RSS_DESCRIPTION",
-    "A local push-based RSS simulator for development and testing.",
-)
-FEED_PATH = os.getenv("MOCK_RSS_PATH", "/rss.xml")
-MAX_ITEMS = int(os.getenv("MOCK_RSS_MAX_ITEMS", "100"))
-AUTO_PUSH_SECONDS = int(os.getenv("MOCK_RSS_AUTO_PUSH_SECONDS", "120"))
-
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DATA_FILE = DATA_DIR / "items.json"
-LOCAL_TZ = ZoneInfo(TIMEZONE_NAME)
 AUTO_NEWS_TEMPLATES = [
     {
         "title": "港口作业效率回升",
@@ -70,12 +57,46 @@ AUTO_NEWS_TEMPLATES = [
 ]
 
 
+@dataclass(frozen=True)
+class Config:
+    host: str
+    port: int
+    timezone_name: str
+    feed_title: str
+    feed_description: str
+    feed_path: str
+    max_items: int
+    auto_push_seconds: int
+    local_tz: ZoneInfo
+
+    @classmethod
+    def from_env(cls) -> Config:
+        timezone_name = os.getenv("MOCK_RSS_TIMEZONE", "Asia/Shanghai")
+        return cls(
+            host=os.getenv("MOCK_RSS_HOST", "127.0.0.1"),
+            port=int(os.getenv("MOCK_RSS_PORT", "8787")),
+            timezone_name=timezone_name,
+            feed_title=os.getenv("MOCK_RSS_TITLE", "Crucix Mock RSS Feed"),
+            feed_description=os.getenv(
+                "MOCK_RSS_DESCRIPTION",
+                "A local push-based RSS simulator for development and testing.",
+            ),
+            feed_path=os.getenv("MOCK_RSS_PATH", "/rss.xml"),
+            max_items=int(os.getenv("MOCK_RSS_MAX_ITEMS", "100")),
+            auto_push_seconds=int(os.getenv("MOCK_RSS_AUTO_PUSH_SECONDS", "120")),
+            local_tz=ZoneInfo(timezone_name),
+        )
+
+
+CONFIG = Config.from_env()
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def local_now() -> datetime:
-    return datetime.now(LOCAL_TZ)
+    return datetime.now(CONFIG.local_tz)
 
 
 def normalize_timestamp(value: str | None) -> str:
@@ -84,17 +105,58 @@ def normalize_timestamp(value: str | None) -> str:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=LOCAL_TZ)
-        return parsed.astimezone(LOCAL_TZ).isoformat()
+            parsed = parsed.replace(tzinfo=CONFIG.local_tz)
+        return parsed.astimezone(CONFIG.local_tz).isoformat()
     except ValueError:
         return local_now().isoformat()
 
 
+@dataclass(frozen=True)
+class FeedItem:
+    id: str
+    title: str
+    description: str
+    link: str
+    category: str
+    pub_date: str
+    author: str
+
+    @classmethod
+    def from_payload(
+        cls,
+        payload: dict[str, Any],
+        config: Config,
+        *,
+        default_author: str = "mockdatasource",
+    ) -> FeedItem:
+        item_id = str(payload.get("id") or f"item-{int(utc_now().timestamp() * 1000)}")
+        return cls(
+            id=item_id,
+            title=str(payload.get("title") or "Untitled item"),
+            description=str(payload.get("description") or ""),
+            link=str(
+                payload.get("link")
+                or f"http://{config.host}:{config.port}/articles/{escape(item_id)}"
+            ),
+            category=str(payload.get("category") or "general"),
+            pub_date=normalize_timestamp(payload.get("pub_date")),
+            author=str(payload.get("author") or default_author),
+        )
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any], config: Config) -> FeedItem:
+        return cls.from_payload(payload, config, default_author="mockdatasource")
+
+    def to_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
 class FeedStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, config: Config) -> None:
         self.path = path
+        self.config = config
         self.lock = threading.Lock()
-        self.items: list[dict[str, Any]] = []
+        self.items: list[FeedItem] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._load()
 
@@ -104,61 +166,58 @@ class FeedStore:
             self._save()
             return
         try:
-            self.items = json.loads(self.path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            self.items = [FeedItem.from_dict(item, self.config) for item in payload]
+        except (AttributeError, TypeError, json.JSONDecodeError, OSError):
             self.items = self._seed_items()
             self._save()
 
     def _save(self) -> None:
         self.path.write_text(
-            json.dumps(self.items[:MAX_ITEMS], ensure_ascii=False, indent=2),
+            json.dumps(
+                [item.to_dict() for item in self.items[: self.config.max_items]],
+                ensure_ascii=False,
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
-    def _seed_items(self) -> list[dict[str, Any]]:
+    def _seed_items(self) -> list[FeedItem]:
         now = local_now().isoformat()
         return [
-            {
-                "id": "seed-1",
-                "title": "Mock feed online",
-                "description": "The mock RSS datasource started successfully.",
-                "link": "http://localhost:8787/articles/seed-1",
-                "category": "system",
-                "pub_date": now,
-                "author": "mockdatasource",
-            },
-            {
-                "id": "seed-2",
-                "title": "Push to /push to simulate a new article",
-                "description": "POST JSON to /push and the item will appear in rss.xml.",
-                "link": "http://localhost:8787/articles/seed-2",
-                "category": "guide",
-                "pub_date": now,
-                "author": "mockdatasource",
-            },
+            FeedItem(
+                id="seed-1",
+                title="Mock feed online",
+                description="The mock RSS datasource started successfully.",
+                link=f"http://{self.config.host}:{self.config.port}/articles/seed-1",
+                category="system",
+                pub_date=now,
+                author="mockdatasource",
+            ),
+            FeedItem(
+                id="seed-2",
+                title="Push to /push to simulate a new article",
+                description="POST JSON to /push and the item will appear in rss.xml.",
+                link=f"http://{self.config.host}:{self.config.port}/articles/seed-2",
+                category="guide",
+                pub_date=now,
+                author="mockdatasource",
+            ),
         ]
 
-    def list_items(self) -> list[dict[str, Any]]:
+    def list_items(self) -> list[FeedItem]:
         with self.lock:
-            return list(self.items[:MAX_ITEMS])
+            return list(self.items[: self.config.max_items])
 
-    def add_item(self, payload: dict[str, Any]) -> dict[str, Any]:
-        item_id = str(payload.get("id") or f"item-{int(utc_now().timestamp() * 1000)}")
-        item = {
-            "id": item_id,
-            "title": str(payload.get("title") or "Untitled item"),
-            "description": str(payload.get("description") or ""),
-            "link": str(
-                payload.get("link")
-                or f"http://{HOST}:{PORT}/articles/{escape(item_id)}"
-            ),
-            "category": str(payload.get("category") or "general"),
-            "pub_date": normalize_timestamp(payload.get("pub_date")),
-            "author": str(payload.get("author") or "mockdatasource"),
-        }
+    def add_item(self, payload: FeedItem | dict[str, Any]) -> FeedItem:
+        item = (
+            payload
+            if isinstance(payload, FeedItem)
+            else FeedItem.from_payload(payload, self.config)
+        )
         with self.lock:
             self.items.insert(0, item)
-            self.items = self.items[:MAX_ITEMS]
+            self.items = self.items[: self.config.max_items]
             self._save()
         return item
 
@@ -168,7 +227,7 @@ class FeedStore:
             self._save()
 
 
-store = FeedStore(DATA_FILE)
+store = FeedStore(DATA_FILE, CONFIG)
 
 
 def rss_date(value: str) -> str:
@@ -177,19 +236,19 @@ def rss_date(value: str) -> str:
     except ValueError:
         dt = local_now()
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=LOCAL_TZ)
-    return format_datetime(dt.astimezone(LOCAL_TZ))
+        dt = dt.replace(tzinfo=CONFIG.local_tz)
+    return format_datetime(dt.astimezone(CONFIG.local_tz))
 
 
-def build_rss(items: list[dict[str, Any]], base_url: str) -> str:
-    latest = rss_date(items[0]["pub_date"]) if items else rss_date(local_now().isoformat())
+def build_rss(items: list[FeedItem], base_url: str) -> str:
+    latest = rss_date(items[0].pub_date) if items else rss_date(local_now().isoformat())
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<rss version="2.0">',
         "<channel>",
-        f"<title>{escape(FEED_TITLE)}</title>",
-        f"<link>{escape(base_url + FEED_PATH)}</link>",
-        f"<description>{escape(FEED_DESCRIPTION)}</description>",
+        f"<title>{escape(CONFIG.feed_title)}</title>",
+        f"<link>{escape(base_url + CONFIG.feed_path)}</link>",
+        f"<description>{escape(CONFIG.feed_description)}</description>",
         "<language>zh-cn</language>",
         f"<lastBuildDate>{latest}</lastBuildDate>",
     ]
@@ -197,13 +256,13 @@ def build_rss(items: list[dict[str, Any]], base_url: str) -> str:
         parts.extend(
             [
                 "<item>",
-                f"<guid>{escape(item['id'])}</guid>",
-                f"<title>{escape(item['title'])}</title>",
-                f"<description>{escape(item['description'])}</description>",
-                f"<link>{escape(item['link'])}</link>",
-                f"<category>{escape(item['category'])}</category>",
-                f"<author>{escape(item['author'])}</author>",
-                f"<pubDate>{rss_date(item['pub_date'])}</pubDate>",
+                f"<guid>{escape(item.id)}</guid>",
+                f"<title>{escape(item.title)}</title>",
+                f"<description>{escape(item.description)}</description>",
+                f"<link>{escape(item.link)}</link>",
+                f"<category>{escape(item.category)}</category>",
+                f"<author>{escape(item.author)}</author>",
+                f"<pubDate>{rss_date(item.pub_date)}</pubDate>",
                 "</item>",
             ]
         )
@@ -218,29 +277,29 @@ class AutoNewsPublisher(threading.Thread):
         self.stop_event = stop_event
         self.template_index = 0
 
-    def _next_payload(self) -> dict[str, Any]:
+    def _next_item(self) -> FeedItem:
         template = AUTO_NEWS_TEMPLATES[self.template_index % len(AUTO_NEWS_TEMPLATES)]
         self.template_index += 1
         item_id = f"auto-{int(utc_now().timestamp() * 1000)}"
-        return {
-            "id": item_id,
-            "title": template["title"],
-            "description": template["description"],
-            "link": f"http://{HOST}:{PORT}/articles/{item_id}",
-            "category": template["category"],
-            "pub_date": local_now().isoformat(),
-            "author": "mockdatasource-auto",
-        }
+        return FeedItem(
+            id=item_id,
+            title=template["title"],
+            description=template["description"],
+            link=f"http://{CONFIG.host}:{CONFIG.port}/articles/{item_id}",
+            category=template["category"],
+            pub_date=local_now().isoformat(),
+            author="mockdatasource-auto",
+        )
 
     def run(self) -> None:
         if self.interval_seconds <= 0:
             return
 
         while not self.stop_event.wait(self.interval_seconds):
-            item = store.add_item(self._next_payload())
+            item = store.add_item(self._next_item())
             print(
                 f"[{local_now().strftime('%Y-%m-%d %H:%M:%S')}] "
-                f"auto-generated item: {item['id']} {item['title']}"
+                f"auto-generated item: {item.id} {item.title}"
             )
 
 
@@ -248,7 +307,7 @@ class MockRssHandler(BaseHTTPRequestHandler):
     server_version = "MockRSS/1.0"
 
     def _base_url(self) -> str:
-        host = self.headers.get("Host") or f"{HOST}:{PORT}"
+        host = self.headers.get("Host") or f"{CONFIG.host}:{CONFIG.port}"
         return f"http://{host}"
 
     def _get_request_charset(self) -> str | None:
@@ -312,7 +371,7 @@ class MockRssHandler(BaseHTTPRequestHandler):
                 "\n".join(
                     [
                         "Mock RSS datasource is running.",
-                        f"Feed: {self._base_url()}{FEED_PATH}",
+                        f"Feed: {self._base_url()}{CONFIG.feed_path}",
                         "POST /push with JSON to add an item.",
                     ]
                 )
@@ -324,18 +383,18 @@ class MockRssHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "items": len(store.list_items()),
-                    "feed_url": f"{self._base_url()}{FEED_PATH}",
+                    "feed_url": f"{self._base_url()}{CONFIG.feed_path}",
                 }
             )
             return
 
         if parsed.path == "/items":
             query = parse_qs(parsed.query)
-            limit = min(int(query.get("limit", [str(MAX_ITEMS)])[0]), MAX_ITEMS)
-            self._send_json({"items": store.list_items()[:limit]})
+            limit = min(int(query.get("limit", [str(CONFIG.max_items)])[0]), CONFIG.max_items)
+            self._send_json({"items": [item.to_dict() for item in store.list_items()[:limit]]})
             return
 
-        if parsed.path == FEED_PATH:
+        if parsed.path == CONFIG.feed_path:
             rss = build_rss(store.list_items(), self._base_url())
             self._send_text(rss, "application/rss+xml; charset=utf-8")
             return
@@ -358,8 +417,8 @@ class MockRssHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "status": "accepted",
-                    "item": item,
-                    "feed_url": f"{self._base_url()}{FEED_PATH}",
+                    "item": item.to_dict(),
+                    "feed_url": f"{self._base_url()}{CONFIG.feed_path}",
                 },
                 HTTPStatus.CREATED,
             )
@@ -367,7 +426,12 @@ class MockRssHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/reset":
             store.reset()
-            self._send_json({"status": "reset", "items": store.list_items()})
+            self._send_json(
+                {
+                    "status": "reset",
+                    "items": [item.to_dict() for item in store.list_items()],
+                }
+            )
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
@@ -379,14 +443,14 @@ class MockRssHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     stop_event = threading.Event()
-    publisher = AutoNewsPublisher(AUTO_PUSH_SECONDS, stop_event)
+    publisher = AutoNewsPublisher(CONFIG.auto_push_seconds, stop_event)
     publisher.start()
 
-    server = ThreadingHTTPServer((HOST, PORT), MockRssHandler)
-    print(f"Mock RSS datasource listening on http://{HOST}:{PORT}")
-    print(f"RSS feed available at http://{HOST}:{PORT}{FEED_PATH}")
-    if AUTO_PUSH_SECONDS > 0:
-        print(f"Auto mock news enabled: every {AUTO_PUSH_SECONDS} seconds")
+    server = ThreadingHTTPServer((CONFIG.host, CONFIG.port), MockRssHandler)
+    print(f"Mock RSS datasource listening on http://{CONFIG.host}:{CONFIG.port}")
+    print(f"RSS feed available at http://{CONFIG.host}:{CONFIG.port}{CONFIG.feed_path}")
+    if CONFIG.auto_push_seconds > 0:
+        print(f"Auto mock news enabled: every {CONFIG.auto_push_seconds} seconds")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

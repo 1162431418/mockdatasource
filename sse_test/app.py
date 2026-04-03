@@ -20,6 +20,7 @@ import os
 import queue
 import threading
 import time
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,17 +30,9 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 
-HOST = os.getenv("MOCK_SSE_HOST", "127.0.0.1")
-PORT = int(os.getenv("MOCK_SSE_PORT", "8790"))
-TIMEZONE_NAME = os.getenv("MOCK_SSE_TIMEZONE", "Asia/Shanghai")
-HEARTBEAT_SECONDS = int(os.getenv("MOCK_SSE_HEARTBEAT_SECONDS", "5"))
-MAX_MESSAGES = int(os.getenv("MOCK_SSE_MAX_MESSAGES", "200"))
-AUTO_PUSH_SECONDS = int(os.getenv("MOCK_SSE_AUTO_PUSH_SECONDS", "120"))
-
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DATA_FILE = DATA_DIR / "messages.json"
-LOCAL_TZ = ZoneInfo(TIMEZONE_NAME)
 AUTO_EVENT_TEMPLATES = [
     {
         "event": "alert",
@@ -68,71 +61,123 @@ AUTO_EVENT_TEMPLATES = [
 ]
 
 
+@dataclass(frozen=True)
+class Config:
+    host: str
+    port: int
+    timezone_name: str
+    heartbeat_seconds: int
+    max_messages: int
+    auto_push_seconds: int
+    local_tz: ZoneInfo
+
+    @classmethod
+    def from_env(cls) -> Config:
+        timezone_name = os.getenv("MOCK_SSE_TIMEZONE", "Asia/Shanghai")
+        return cls(
+            host=os.getenv("MOCK_SSE_HOST", "127.0.0.1"),
+            port=int(os.getenv("MOCK_SSE_PORT", "8790")),
+            timezone_name=timezone_name,
+            heartbeat_seconds=int(os.getenv("MOCK_SSE_HEARTBEAT_SECONDS", "5")),
+            max_messages=int(os.getenv("MOCK_SSE_MAX_MESSAGES", "200")),
+            auto_push_seconds=int(os.getenv("MOCK_SSE_AUTO_PUSH_SECONDS", "120")),
+            local_tz=ZoneInfo(timezone_name),
+        )
+
+
+CONFIG = Config.from_env()
+
+
 def local_now() -> datetime:
-    return datetime.now(LOCAL_TZ)
+    return datetime.now(CONFIG.local_tz)
 
 
 def iso_now() -> str:
     return local_now().isoformat()
 
 
+@dataclass(frozen=True)
+class SseMessage:
+    id: str
+    event: str
+    data: dict[str, Any]
+    timestamp: str
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> SseMessage:
+        raw_data = payload.get("data")
+        data = (
+            dict(raw_data)
+            if isinstance(raw_data, dict)
+            else {
+                "title": str(payload.get("title") or "Untitled event"),
+                "message": str(payload.get("message") or ""),
+            }
+        )
+        return cls(
+            id=str(payload.get("id") or f"msg-{int(time.time() * 1000)}"),
+            event=str(payload.get("event") or "message"),
+            data=data,
+            timestamp=str(payload.get("timestamp") or iso_now()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 class MessageStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, config: Config) -> None:
         self.path = path
+        self.config = config
         self.lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.messages = self._load()
 
-    def _load(self) -> list[dict[str, Any]]:
+    def _load(self) -> list[SseMessage]:
         if not self.path.exists():
             seed = self._seed_messages()
             self._save(seed)
             return seed
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            return [SseMessage.from_payload(message) for message in payload]
+        except (AttributeError, OSError, TypeError, json.JSONDecodeError):
             seed = self._seed_messages()
             self._save(seed)
             return seed
 
-    def _save(self, messages: list[dict[str, Any]]) -> None:
+    def _save(self, messages: list[SseMessage]) -> None:
         self.path.write_text(
-            json.dumps(messages[:MAX_MESSAGES], ensure_ascii=False, indent=2),
+            json.dumps(
+                [message.to_dict() for message in messages[: self.config.max_messages]],
+                ensure_ascii=False,
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
-    def _seed_messages(self) -> list[dict[str, Any]]:
+    def _seed_messages(self) -> list[SseMessage]:
         return [
-            {
-                "id": "seed-1",
-                "event": "system",
-                "data": {
+            SseMessage(
+                id="seed-1",
+                event="system",
+                data={
                     "title": "SSE service online",
-                    "message": "The mock SSE datasource started successfully."
+                    "message": "The mock SSE datasource started successfully.",
                 },
-                "timestamp": iso_now(),
-            }
+                timestamp=iso_now(),
+            )
         ]
 
-    def list_messages(self) -> list[dict[str, Any]]:
+    def list_messages(self) -> list[SseMessage]:
         with self.lock:
-            return list(self.messages[:MAX_MESSAGES])
+            return list(self.messages[: self.config.max_messages])
 
-    def add_message(self, payload: dict[str, Any]) -> dict[str, Any]:
-        message = {
-            "id": str(payload.get("id") or f"msg-{int(time.time() * 1000)}"),
-            "event": str(payload.get("event") or "message"),
-            "data": payload.get("data")
-            if isinstance(payload.get("data"), dict)
-            else {
-                "title": str(payload.get("title") or "Untitled event"),
-                "message": str(payload.get("message") or ""),
-            },
-            "timestamp": str(payload.get("timestamp") or iso_now()),
-        }
+    def add_message(self, payload: SseMessage | dict[str, Any]) -> SseMessage:
+        message = payload if isinstance(payload, SseMessage) else SseMessage.from_payload(payload)
         with self.lock:
             self.messages.insert(0, message)
-            self.messages = self.messages[:MAX_MESSAGES]
+            self.messages = self.messages[: self.config.max_messages]
             self._save(self.messages)
         return message
 
@@ -145,19 +190,19 @@ class MessageStore:
 class SubscriberHub:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.subscribers: set[queue.Queue[dict[str, Any]]] = set()
+        self.subscribers: set[queue.Queue[SseMessage]] = set()
 
-    def subscribe(self) -> queue.Queue[dict[str, Any]]:
-        q: queue.Queue[dict[str, Any]] = queue.Queue()
+    def subscribe(self) -> queue.Queue[SseMessage]:
+        q: queue.Queue[SseMessage] = queue.Queue()
         with self.lock:
             self.subscribers.add(q)
         return q
 
-    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+    def unsubscribe(self, q: queue.Queue[SseMessage]) -> None:
         with self.lock:
             self.subscribers.discard(q)
 
-    def publish(self, message: dict[str, Any]) -> None:
+    def publish(self, message: SseMessage) -> None:
         with self.lock:
             subscribers = list(self.subscribers)
         for q in subscribers:
@@ -168,33 +213,33 @@ class SubscriberHub:
             return len(self.subscribers)
 
 
-store = MessageStore(DATA_FILE)
+store = MessageStore(DATA_FILE, CONFIG)
 hub = SubscriberHub()
 
 
-def sse_frame(message: dict[str, Any]) -> str:
-    payload = json.dumps(message["data"], ensure_ascii=False)
+def sse_frame(message: SseMessage) -> str:
+    payload = json.dumps(message.data, ensure_ascii=False)
     return "\n".join(
         [
-            f"id: {message['id']}",
-            f"event: {message['event']}",
+            f"id: {message.id}",
+            f"event: {message.event}",
             f"data: {payload}",
-            f"data: {{\"timestamp\":\"{message['timestamp']}\"}}",
+            f"data: {{\"timestamp\":\"{message.timestamp}\"}}",
             "",
         ]
     ) + "\n"
 
 
-def heartbeat_message() -> dict[str, Any]:
-    return {
-        "id": f"heartbeat-{int(time.time() * 1000)}",
-        "event": "heartbeat",
-        "data": {
+def heartbeat_message() -> SseMessage:
+    return SseMessage(
+        id=f"heartbeat-{int(time.time() * 1000)}",
+        event="heartbeat",
+        data={
             "status": "alive",
             "subscribers": hub.count(),
         },
-        "timestamp": iso_now(),
-    }
+        timestamp=iso_now(),
+    )
 
 
 class AutoEventPublisher(threading.Thread):
@@ -204,26 +249,26 @@ class AutoEventPublisher(threading.Thread):
         self.stop_event = stop_event
         self.template_index = 0
 
-    def _next_payload(self) -> dict[str, Any]:
+    def _next_message(self) -> SseMessage:
         template = AUTO_EVENT_TEMPLATES[self.template_index % len(AUTO_EVENT_TEMPLATES)]
         self.template_index += 1
-        return {
-            "id": f"auto-{int(time.time() * 1000)}",
-            "event": template["event"],
-            "data": dict(template["data"]),
-            "timestamp": iso_now(),
-        }
+        return SseMessage(
+            id=f"auto-{int(time.time() * 1000)}",
+            event=template["event"],
+            data=dict(template["data"]),
+            timestamp=iso_now(),
+        )
 
     def run(self) -> None:
         if self.interval_seconds <= 0:
             return
 
         while not self.stop_event.wait(self.interval_seconds):
-            message = store.add_message(self._next_payload())
+            message = store.add_message(self._next_message())
             hub.publish(message)
             print(
                 f"[{local_now().strftime('%Y-%m-%d %H:%M:%S')}] "
-                f"auto-generated event: {message['id']} {message['event']}"
+                f"auto-generated event: {message.id} {message.event}"
             )
 
 
@@ -265,7 +310,7 @@ class SseHandler(BaseHTTPRequestHandler):
                 "\n".join(
                     [
                         "Mock SSE datasource is running.",
-                        f"Events: http://{HOST}:{PORT}/events",
+                        f"Events: http://{CONFIG.host}:{CONFIG.port}/events",
                         "POST /push with JSON to broadcast an event.",
                     ]
                 )
@@ -278,13 +323,13 @@ class SseHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "subscribers": hub.count(),
                     "messages": len(store.list_messages()),
-                    "timezone": TIMEZONE_NAME,
+                    "timezone": CONFIG.timezone_name,
                 }
             )
             return
 
         if parsed.path == "/messages":
-            self._send_json({"messages": store.list_messages()})
+            self._send_json({"messages": [message.to_dict() for message in store.list_messages()]})
             return
 
         if parsed.path == "/events":
@@ -311,7 +356,7 @@ class SseHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "status": "accepted",
-                    "message": message,
+                    "message": message.to_dict(),
                     "subscribers": hub.count(),
                 },
                 HTTPStatus.CREATED,
@@ -320,7 +365,12 @@ class SseHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/reset":
             store.reset()
-            self._send_json({"status": "reset", "messages": store.list_messages()})
+            self._send_json(
+                {
+                    "status": "reset",
+                    "messages": [message.to_dict() for message in store.list_messages()],
+                }
+            )
             return
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
@@ -337,11 +387,11 @@ class SseHandler(BaseHTTPRequestHandler):
         try:
             for message in reversed(store.list_messages()[:10]):
                 self.wfile.write(sse_frame(message).encode("utf-8"))
-            self.wfile.flush()
+                self.wfile.flush()
 
             while True:
                 try:
-                    message = q.get(timeout=HEARTBEAT_SECONDS)
+                    message = q.get(timeout=CONFIG.heartbeat_seconds)
                 except queue.Empty:
                     message = heartbeat_message()
 
@@ -360,14 +410,14 @@ class SseHandler(BaseHTTPRequestHandler):
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     stop_event = threading.Event()
-    publisher = AutoEventPublisher(AUTO_PUSH_SECONDS, stop_event)
+    publisher = AutoEventPublisher(CONFIG.auto_push_seconds, stop_event)
     publisher.start()
 
-    server = ThreadingHTTPServer((HOST, PORT), SseHandler)
-    print(f"Mock SSE datasource listening on http://{HOST}:{PORT}")
-    print(f"SSE stream available at http://{HOST}:{PORT}/events")
-    if AUTO_PUSH_SECONDS > 0:
-        print(f"Auto SSE push enabled: every {AUTO_PUSH_SECONDS} seconds")
+    server = ThreadingHTTPServer((CONFIG.host, CONFIG.port), SseHandler)
+    print(f"Mock SSE datasource listening on http://{CONFIG.host}:{CONFIG.port}")
+    print(f"SSE stream available at http://{CONFIG.host}:{CONFIG.port}/events")
+    if CONFIG.auto_push_seconds > 0:
+        print(f"Auto SSE push enabled: every {CONFIG.auto_push_seconds} seconds")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -4,6 +4,11 @@
 
 服务支持通过 HTTP 接口写入新闻条目，并以 RSS 2.0 XML 的形式对外输出。数据会持久化到本地文件，服务重启后仍可保留历史内容。
 
+当前实现使用两个轻量数据类统一内部结构：
+
+- `Config`：负责收敛环境变量和运行配置
+- `FeedItem`：负责定义 RSS 条目字段和序列化结构
+
 ## 功能说明
 
 - 提供标准 RSS 2.0 输出
@@ -36,6 +41,33 @@ python rss_test/app.py
 
 - 服务地址：`http://127.0.0.1:8787`
 - RSS 地址：`http://127.0.0.1:8787/rss.xml`
+
+## 数据模型
+
+### `Config`
+
+用于统一管理以下配置项：
+
+- `host`
+- `port`
+- `timezone_name`
+- `feed_title`
+- `feed_description`
+- `feed_path`
+- `max_items`
+- `auto_push_seconds`
+
+### `FeedItem`
+
+用于统一描述 RSS 条目，包含以下字段：
+
+- `id`
+- `title`
+- `description`
+- `link`
+- `category`
+- `pub_date`
+- `author`
 
 ## 接口说明
 
@@ -145,6 +177,12 @@ rss_test/data/items.json
 $env:MOCK_RSS_PORT="8888"
 python rss_test/app.py
 ```
+
+说明：
+
+- `MOCK_RSS_AUTO_PUSH_SECONDS` 默认值为 `120`
+- 当 `MOCK_RSS_AUTO_PUSH_SECONDS <= 0` 时，将关闭自动生成功能
+- 所有环境变量会在服务启动时统一加载到 `Config`
 
 ## 适用场景
 

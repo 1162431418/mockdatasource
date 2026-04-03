@@ -4,6 +4,11 @@
 
 服务支持通过 HTTP 接口写入消息，并将事件广播给所有已连接的 SSE 客户端。历史消息会持久化到本地文件，便于调试和回放最近数据。
 
+当前实现使用两个轻量数据类统一内部结构：
+
+- `Config`：负责收敛环境变量和运行配置
+- `SseMessage`：负责定义 SSE 消息字段和序列化结构
+
 ## 功能说明
 
 - 提供标准 SSE 事件流接口
@@ -37,6 +42,28 @@ python sse_test/app.py
 
 - 服务地址：`http://127.0.0.1:8790`
 - SSE 地址：`http://127.0.0.1:8790/events`
+
+## 数据模型
+
+### `Config`
+
+用于统一管理以下配置项：
+
+- `host`
+- `port`
+- `timezone_name`
+- `heartbeat_seconds`
+- `max_messages`
+- `auto_push_seconds`
+
+### `SseMessage`
+
+用于统一描述 SSE 消息，包含以下字段：
+
+- `id`
+- `event`
+- `data`
+- `timestamp`
 
 ## 接口说明
 
@@ -178,6 +205,13 @@ sse_test/data/messages.json
 $env:MOCK_SSE_PORT="8890"
 python sse_test/app.py
 ```
+
+说明：
+
+- `MOCK_SSE_HEARTBEAT_SECONDS` 默认值为 `5`
+- `MOCK_SSE_AUTO_PUSH_SECONDS` 默认值为 `120`
+- 当 `MOCK_SSE_AUTO_PUSH_SECONDS <= 0` 时，将关闭自动推送功能
+- 所有环境变量会在服务启动时统一加载到 `Config`
 
 ## 适用场景
 
